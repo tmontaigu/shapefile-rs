@@ -595,47 +595,249 @@ impl EsriShape for PolygonZ {
     }
 }
 
+/// Bounding box of a ring.
+///
+/// Used as a cheap pre-filter before the (more expensive) point-in-ring test.
+#[cfg(feature = "geo-types")]
+#[derive(Debug, Clone, Copy)]
+struct RingBounds {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+#[cfg(feature = "geo-types")]
+impl RingBounds {
+    fn of<P: HasXY>(points: &[P]) -> Self {
+        let mut bounds = RingBounds {
+            min_x: f64::INFINITY,
+            min_y: f64::INFINITY,
+            max_x: f64::NEG_INFINITY,
+            max_y: f64::NEG_INFINITY,
+        };
+        for point in points {
+            bounds.min_x = bounds.min_x.min(point.x());
+            bounds.min_y = bounds.min_y.min(point.y());
+            bounds.max_x = bounds.max_x.max(point.x());
+            bounds.max_y = bounds.max_y.max(point.y());
+        }
+        bounds
+    }
+
+    fn contains(&self, other: &RingBounds) -> bool {
+        self.min_x <= other.min_x
+            && self.max_x >= other.max_x
+            && self.min_y <= other.min_y
+            && self.max_y >= other.max_y
+    }
+}
+
+#[cfg(feature = "geo-types")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointLocation {
+    Outside,
+    Inside,
+    OnBoundary,
+}
+
+/// Locate a point relative to a closed ring using a horizontal ray-casting test.
+#[cfg(feature = "geo-types")]
+fn locate_point_in_ring<P: HasXY>(point: &P, ring: &[P]) -> PointLocation {
+    if ring.len() < 3 {
+        return PointLocation::Outside;
+    }
+
+    let (px, py) = (point.x(), point.y());
+    let mut inside = false;
+    let mut prev = &ring[ring.len() - 1];
+    for cur in ring {
+        let (ax, ay) = (prev.x(), prev.y());
+        let (bx, by) = (cur.x(), cur.y());
+
+        if point_on_segment(px, py, ax, ay, bx, by) {
+            return PointLocation::OnBoundary;
+        }
+
+        // Count the crossings of the horizontal ray going towards +x.
+        if (ay > py) != (by > py) {
+            let crossing_x = ax + (py - ay) * (bx - ax) / (by - ay);
+            if px < crossing_x {
+                inside = !inside;
+            }
+        }
+        prev = cur;
+    }
+
+    if inside {
+        PointLocation::Inside
+    } else {
+        PointLocation::Outside
+    }
+}
+
+#[cfg(feature = "geo-types")]
+fn point_on_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    if px < ax.min(bx) || px > ax.max(bx) || py < ay.min(by) || py > ay.max(by) {
+        return false;
+    }
+    let dx = bx - ax;
+    let dy = by - ay;
+    let cross = dx * (py - ay) - dy * (px - ax);
+    let scale = dx.abs().max(dy.abs());
+    cross.abs() <= 1e-12 * scale * scale.max(1.0)
+}
+
+/// Absolute area of a ring (shoelace formula).
+#[cfg(feature = "geo-types")]
+fn ring_area<P: HasXY>(ring: &[P]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+
+    let mut twice_area = 0.0;
+    let mut prev = &ring[ring.len() - 1];
+    for cur in ring {
+        twice_area += prev.x() * cur.y() - cur.x() * prev.y();
+        prev = cur;
+    }
+    (twice_area / 2.0).abs()
+}
+
+/// Returns `true` if `inner` lies inside `outer`.
+///
+/// A hole may touch its polygon at one or more vertices; vertices sitting on
+/// the boundary of `outer` are skipped and the first vertex that is strictly
+/// inside or outside decides.
+#[cfg(feature = "geo-types")]
+fn ring_is_inside<P: HasXY>(inner: &[P], outer: &[P]) -> bool {
+    for point in inner {
+        match locate_point_in_ring(point, outer) {
+            PointLocation::Inside => return true,
+            PointLocation::Outside => return false,
+            PointLocation::OnBoundary => continue,
+        }
+    }
+    // Every vertex of `inner` sits on the boundary of `outer`
+    // (for instance two identical rings).
+    !inner.is_empty()
+}
+
+/// An outer ring paired with the inner rings (holes) it contains.
+#[cfg(feature = "geo-types")]
+pub(crate) type RingGroup<PointType> = (Vec<PointType>, Vec<Vec<PointType>>);
+
+/// Groups the rings of a shapefile Polygon into `(outer, inners)` pairs.
+///
+/// A shapefile Polygon record does not say which outer ring a hole belongs to:
+/// the winding order only distinguishes outer rings from inner rings. Each
+/// inner ring is therefore attached to the smallest outer ring that contains
+/// it, rather than to the outer ring that happens to precede it in the record.
+#[cfg(feature = "geo-types")]
+pub(crate) fn group_rings_by_containment<PointType>(
+    rings: Vec<PolygonRing<PointType>>,
+) -> Result<Vec<RingGroup<PointType>>, Error>
+where
+    PointType: HasXY + Copy,
+{
+    struct OuterRing<PointType> {
+        points: Vec<PointType>,
+        bounds: RingBounds,
+        area: f64,
+        inners: Vec<Vec<PointType>>,
+    }
+
+    let mut outers: Vec<OuterRing<PointType>> = Vec::new();
+    let mut inners: Vec<Vec<PointType>> = Vec::new();
+
+    for ring in rings {
+        match ring {
+            PolygonRing::Outer(points) => {
+                let bounds = RingBounds::of(&points);
+                let area = ring_area(&points);
+                outers.push(OuterRing {
+                    points,
+                    bounds,
+                    area,
+                    inners: Vec::new(),
+                });
+            }
+            PolygonRing::Inner(points) => inners.push(points),
+        }
+    }
+
+    for inner in inners {
+        let inner_bounds = RingBounds::of(&inner);
+
+        let mut container: Option<usize> = None;
+        for (index, outer) in outers.iter().enumerate() {
+            if !outer.bounds.contains(&inner_bounds) {
+                continue;
+            }
+            if !ring_is_inside(&inner, &outer.points) {
+                continue;
+            }
+            // Several outer rings may contain the hole when polygons are
+            // nested (an island in a lake on an island): keep the smallest.
+            match container {
+                Some(current) if outers[current].area <= outer.area => {}
+                _ => container = Some(index),
+            }
+        }
+
+        match container {
+            Some(index) => outers[index].inners.push(inner),
+            None => return Err(Error::OrphanedInnerRing),
+        }
+    }
+
+    Ok(outers
+        .into_iter()
+        .map(|outer| (outer.points, outer.inners))
+        .collect())
+}
+
+#[cfg(feature = "geo-types")]
+impl HasXY for Coord<f64> {
+    fn x(&self) -> f64 {
+        self.x
+    }
+
+    fn y(&self) -> f64 {
+        self.y
+    }
+}
+
 #[cfg(feature = "geo-types")]
 impl<PointType> TryFrom<GenericPolygon<PointType>> for geo_types::MultiPolygon<f64>
 where
-    PointType: ShrinkablePoint + GrowablePoint + Copy,
+    PointType: ShrinkablePoint + GrowablePoint + HasXY + Copy,
     geo_types::Coord<f64>: From<PointType>,
 {
     type Error = crate::Error;
 
     fn try_from(p: GenericPolygon<PointType>) -> Result<Self, Self::Error> {
-        let mut last_poly = None;
-        let mut polygons = Vec::<geo_types::Polygon<f64>>::new();
-        for ring in p.rings {
-            match ring {
-                PolygonRing::Outer(points) => {
-                    let exterior = points
-                        .into_iter()
-                        .map(Coord::<f64>::from)
-                        .collect::<Vec<Coord<f64>>>();
-
-                    if let Some(poly) = last_poly.take() {
-                        polygons.push(poly);
-                    }
-                    last_poly = Some(geo_types::Polygon::new(LineString::from(exterior), vec![]))
-                }
-                PolygonRing::Inner(points) => {
-                    let interior = points
-                        .into_iter()
-                        .map(Coord::<f64>::from)
-                        .collect::<Vec<Coord<f64>>>();
-
-                    if let Some(poly) = last_poly.as_mut() {
-                        poly.interiors_push(interior);
-                    } else {
-                        return Err(crate::Error::OrphanedInnerRing);
-                    }
-                }
-            }
-        }
-        if let Some(poly) = last_poly.take() {
-            polygons.push(poly);
-        }
+        let polygons = group_rings_by_containment(p.rings)?
+            .into_iter()
+            .map(|(outer, inners)| {
+                let exterior = outer
+                    .into_iter()
+                    .map(Coord::<f64>::from)
+                    .collect::<Vec<Coord<f64>>>();
+                let interiors = inners
+                    .into_iter()
+                    .map(|points| {
+                        LineString::from(
+                            points
+                                .into_iter()
+                                .map(Coord::<f64>::from)
+                                .collect::<Vec<Coord<f64>>>(),
+                        )
+                    })
+                    .collect::<Vec<LineString<f64>>>();
+                geo_types::Polygon::new(LineString::from(exterior), interiors)
+            })
+            .collect::<Vec<_>>();
         Ok(polygons.into())
     }
 }
@@ -852,5 +1054,155 @@ mod test_geo_types {
         ]);
 
         assert_eq!(converted_polygon, expected_polygon);
+    }
+
+    fn square(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<Point> {
+        vec![
+            Point::new(min_x, min_y),
+            Point::new(min_x, max_y),
+            Point::new(max_x, max_y),
+            Point::new(max_x, min_y),
+            Point::new(min_x, min_y),
+        ]
+    }
+
+    fn expected_ring(points: &[Point], variant: RingType) -> Vec<Coord<f64>> {
+        let mut ring = match variant {
+            RingType::OuterRing => PolygonRing::Outer(points.to_vec()),
+            RingType::InnerRing => PolygonRing::Inner(points.to_vec()),
+        };
+        ring.close_and_reorder();
+        ring.points()
+            .iter()
+            .map(|point| Coord::<f64>::from(*point))
+            .collect()
+    }
+
+    #[test]
+    fn inner_ring_is_attached_to_the_outer_ring_containing_it() {
+        // Two disjoint outer rings followed by a hole that lies inside the
+        // first one. Attaching the hole to whatever outer ring was seen last
+        // would put it inside the disjoint square B.
+        let outer_a = square(-10.0, -10.0, 10.0, 10.0);
+        let outer_b = square(20.0, 0.0, 21.0, 1.0);
+        let hole = square(-1.0, -1.0, 1.0, 1.0);
+
+        let polygon = Polygon::with_rings(vec![
+            PolygonRing::Outer(outer_a.clone()),
+            PolygonRing::Outer(outer_b.clone()),
+            PolygonRing::Inner(hole.clone()),
+        ]);
+
+        let converted = geo_types::MultiPolygon::<f64>::try_from(polygon).unwrap();
+        assert_eq!(converted.0.len(), 2);
+
+        let expected_a = geo_types::Polygon::new(
+            LineString::from(expected_ring(&outer_a, RingType::OuterRing)),
+            vec![LineString::from(expected_ring(&hole, RingType::InnerRing))],
+        );
+        let expected_b = geo_types::Polygon::new(
+            LineString::from(expected_ring(&outer_b, RingType::OuterRing)),
+            vec![],
+        );
+
+        assert_eq!(converted.0[0], expected_a);
+        assert_eq!(converted.0[1], expected_b);
+    }
+
+    #[test]
+    fn inner_ring_is_attached_to_the_smallest_containing_outer_ring() {
+        // An island (outer_b) in a lake (lake) on an island (outer_a), with a
+        // pond (pond) inside the island: each hole must go to the innermost
+        // outer ring that contains it.
+        let outer_a = square(-100.0, -100.0, 100.0, 100.0);
+        let outer_b = square(10.0, 10.0, 20.0, 20.0);
+        let lake = square(-50.0, -50.0, 50.0, 50.0);
+        let pond = square(12.0, 12.0, 18.0, 18.0);
+
+        let polygon = Polygon::with_rings(vec![
+            PolygonRing::Outer(outer_a.clone()),
+            PolygonRing::Outer(outer_b.clone()),
+            PolygonRing::Inner(lake.clone()),
+            PolygonRing::Inner(pond.clone()),
+        ]);
+
+        let converted = geo_types::MultiPolygon::<f64>::try_from(polygon).unwrap();
+        assert_eq!(converted.0.len(), 2);
+
+        let expected_a = geo_types::Polygon::new(
+            LineString::from(expected_ring(&outer_a, RingType::OuterRing)),
+            vec![LineString::from(expected_ring(&lake, RingType::InnerRing))],
+        );
+        let expected_b = geo_types::Polygon::new(
+            LineString::from(expected_ring(&outer_b, RingType::OuterRing)),
+            vec![LineString::from(expected_ring(&pond, RingType::InnerRing))],
+        );
+
+        assert_eq!(converted.0[0], expected_a);
+        assert_eq!(converted.0[1], expected_b);
+    }
+
+    #[test]
+    fn inner_ring_touching_the_outer_ring_at_a_vertex_is_attached() {
+        // The hole shares a vertex with the outer ring: being on the boundary
+        // must not count as being outside.
+        let outer = square(0.0, 0.0, 10.0, 10.0);
+        let hole = vec![
+            Point::new(10.0, 10.0),
+            Point::new(4.0, 10.0),
+            Point::new(4.0, 4.0),
+            Point::new(10.0, 4.0),
+            Point::new(10.0, 10.0),
+        ];
+
+        let polygon = Polygon::with_rings(vec![
+            PolygonRing::Outer(outer.clone()),
+            PolygonRing::Inner(hole.clone()),
+        ]);
+
+        let converted = geo_types::MultiPolygon::<f64>::try_from(polygon).unwrap();
+        assert_eq!(converted.0.len(), 1);
+        assert_eq!(converted.0[0].interiors().len(), 1);
+        assert_eq!(
+            converted.0[0].interiors()[0],
+            LineString::from(expected_ring(&hole, RingType::InnerRing))
+        );
+    }
+
+    #[test]
+    fn inner_ring_not_contained_by_any_outer_ring_is_an_error() {
+        let outer = square(0.0, 0.0, 10.0, 10.0);
+        let orphan = square(20.0, 20.0, 25.0, 25.0);
+
+        let polygon =
+            Polygon::with_rings(vec![PolygonRing::Outer(outer), PolygonRing::Inner(orphan)]);
+
+        let error = geo_types::MultiPolygon::<f64>::try_from(polygon).unwrap_err();
+        assert!(matches!(error, crate::Error::OrphanedInnerRing));
+    }
+
+    #[test]
+    fn inner_ring_before_its_outer_ring_is_still_attached() {
+        // Ring order in a record is not guaranteed; an inner ring listed
+        // before its outer ring should still find its container.
+        let outer = square(0.0, 0.0, 10.0, 10.0);
+        let hole = square(2.0, 2.0, 8.0, 8.0);
+
+        let polygon = Polygon::with_rings(vec![
+            PolygonRing::Inner(hole.clone()),
+            PolygonRing::Outer(outer.clone()),
+        ]);
+
+        let converted = geo_types::MultiPolygon::<f64>::try_from(polygon).unwrap();
+        assert_eq!(converted.0.len(), 1);
+        assert_eq!(converted.0[0].interiors().len(), 1);
+        assert_eq!(
+            converted.0[0].exterior(),
+            &LineString::from(expected_ring(&outer, RingType::OuterRing))
+        );
+        assert_eq!(
+            converted.0[0].interiors()[0],
+            LineString::from(expected_ring(&hole, RingType::InnerRing))
+        );
     }
 }
